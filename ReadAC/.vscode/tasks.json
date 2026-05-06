@@ -1,0 +1,26 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Install dependencies",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"-m",
+				"pip",
+				"install",
+				"-r",
+				"requirements.txt"
+			],
+			"group": "build"
+		},
+		{
+			"label": "Run application",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"src/main.py"
+			]
+		}
+	]
+}
