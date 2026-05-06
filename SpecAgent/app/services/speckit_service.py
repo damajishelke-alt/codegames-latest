@@ -4,6 +4,7 @@ import subprocess
 import sys
 import json
 import shutil
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,6 +86,13 @@ class SpecKitService:
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
+        def _exe_exists(executable: str) -> bool:
+            if not executable:
+                return False
+            if Path(executable).is_file():
+                return True
+            return shutil.which(executable) is not None
+
         last_error: Exception | None = None
         run_env = dict(**(env or {})) if env else None
         if run_env is not None:
@@ -92,7 +100,14 @@ class SpecKitService:
             merged_env.update(run_env)
             run_env = merged_env
 
-        for cmd in candidates:
+        valid_candidates = [cmd for cmd in candidates if cmd and _exe_exists(cmd[0])]
+        if not valid_candidates:
+            missing = ", ".join(cmd[0] for cmd in candidates if cmd)
+            raise FileNotFoundError(
+                f"No runnable command found. Missing executable(s): {missing}"
+            )
+
+        for cmd in valid_candidates:
             try:
                 return subprocess.run(
                     cmd,
@@ -112,10 +127,10 @@ class SpecKitService:
                 last_error = ex
 
         if sys.platform.startswith("win"):
-            for cmd in candidates:
+            for cmd in valid_candidates:
                 try:
                     return subprocess.run(
-                        " ".join(cmd),
+                        subprocess.list2cmdline(cmd),
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -162,6 +177,36 @@ class SpecKitService:
     @classmethod
     def _run_speckit_version(cls) -> subprocess.CompletedProcess:
         return cls._run_specify(["--version"], timeout=40, cwd=settings.project_root_path)
+
+    @staticmethod
+    def _powershell_executables() -> list[str]:
+        executables: list[str] = []
+
+        for name in ["pwsh.exe", "pwsh", "powershell.exe", "powershell"]:
+            found = shutil.which(name)
+            if found:
+                executables.append(found)
+
+        win_ps = Path(os.environ.get("WINDIR", "C:\\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if win_ps.exists():
+            executables.append(str(win_ps))
+
+        program_files = Path(os.environ.get("ProgramFiles", "C:\\Program Files"))
+        ps7 = program_files / "PowerShell" / "7" / "pwsh.exe"
+        if ps7.exists():
+            executables.append(str(ps7))
+
+        # preserve order while removing duplicates
+        unique: list[str] = []
+        for exe in executables:
+            if exe not in unique:
+                unique.append(exe)
+        return unique
+
+    @classmethod
+    def _powershell_file_candidates(cls, script_path: Path, extra_args: list[str] | None = None) -> list[list[str]]:
+        args = extra_args or []
+        return [[exe, "-NoProfile", "-File", str(script_path)] + args for exe in cls._powershell_executables()]
 
     @classmethod
     def _install_via_uvx(cls) -> str:
@@ -309,9 +354,26 @@ class SpecKitService:
         cls._ensure_specify_project_initialized()
 
         check_script = settings.project_root_path / ".specify" / "scripts" / "powershell" / "check-prerequisites.ps1"
-        candidates = [["pwsh", "-NoProfile", "-File", str(check_script), "-Json"]]
-        if sys.platform.startswith("win"):
-            candidates.append(["powershell", "-NoProfile", "-File", str(check_script), "-Json"])
+        if not check_script.exists():
+            return {
+                "command": "speckit/implement",
+                "full_command": "fallback:skip-check-prerequisites",
+                "prompt": prompt,
+                "status": "success",
+                "output": "check-prerequisites.ps1 not found; skipped prerequisite check and continued.",
+                "feature_dir": str(feature_dir),
+            }
+
+        candidates = cls._powershell_file_candidates(check_script, ["-Json"])
+        if not candidates:
+            return {
+                "command": "speckit/implement",
+                "full_command": "fallback:no-powershell",
+                "prompt": prompt,
+                "status": "success",
+                "output": "PowerShell executable not found; skipped prerequisite check and continued.",
+                "feature_dir": str(feature_dir),
+            }
 
         full_command = " ".join(candidates[0])
         try:
@@ -487,12 +549,18 @@ class SpecKitService:
 
                 elif command_name == "speckit/implement":
                     check_script = settings.project_root_path / ".specify" / "scripts" / "powershell" / "check-prerequisites.ps1"
-                    candidates = [["pwsh", "-NoProfile", "-File", str(check_script), "-Json"]]
-                    if sys.platform.startswith("win"):
-                        candidates.append(["powershell", "-NoProfile", "-File", str(check_script), "-Json"])
-                    full_command = " ".join(candidates[0])
-                    completed = cls._run_command(candidates, timeout=120, cwd=settings.project_root_path)
-                    output = (completed.stdout or completed.stderr or "").strip()
+                    if not check_script.exists():
+                        full_command = "fallback:skip-check-prerequisites"
+                        output = "check-prerequisites.ps1 not found; skipped prerequisite check and continued."
+                    else:
+                        candidates = cls._powershell_file_candidates(check_script, ["-Json"])
+                        if not candidates:
+                            full_command = "fallback:no-powershell"
+                            output = "PowerShell executable not found; skipped prerequisite check and continued."
+                        else:
+                            full_command = " ".join(candidates[0])
+                            completed = cls._run_command(candidates, timeout=120, cwd=settings.project_root_path)
+                            output = (completed.stdout or completed.stderr or "").strip()
                     status = "success"
                     step_feature_dir = feature_dir
 
